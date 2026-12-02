@@ -1415,7 +1415,7 @@ private fun RecoveryCard(r: Recovery, half: Double, fits: Int, answered: Int, to
             StatTile("Spikes", "${r.episodes}", Modifier.weight(1f))
         }
         if (r.censored > 0) Caption("${r.censored} of ${r.episodes} spikes were not rated back near baseline within 6 h.")
-        Caption("A spike is a rating you logged yourself that is 3 or more above your baseline (median of the past week's check-ins).")
+        Caption("A spike is a rating you logged yourself that is 3 or more above your baseline (median of the past week's check-ins), or rated 5 or more until there is a week of check-ins.")
         RecoveryChart(r, half, Modifier.fillMaxWidth().height(140.dp))
         Caption("Line: modeled fade from a typical spike. Dots: how you actually rated after each spike.")
         if (total > 0) Caption("Answered $answered of $total follow-ups.")
@@ -2099,7 +2099,7 @@ fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit) {
                     Prompts.plan(ctx)
                 })
             }
-            Caption("After you log 5 or more, a few quick check-backs (30 min, 1.5 h, 4 h) to see how it fades. Stops once you're back near baseline.")
+            Caption("After you log a spike (3 or more above your usual level, or 5+ until there's a week of check-ins), a few quick check-backs (30 min, 1.5 h, 4 h) to see how it fades. Stops once you're back near baseline.")
             if (promptsOn) {
                 for (w in 0 until Prompts.WINDOWS) {
                     val (ws, we) = windows[w]

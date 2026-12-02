@@ -391,15 +391,39 @@ fun rollingBaselines(entries: List<Entry>): Map<LocalDate, Double?> {
     val out = HashMap<LocalDate, Double?>()
     for (ep in first..last) {
         val d = LocalDate.ofEpochDay(ep)
-        val v = (0L until ROLLING_DAYS.toLong()).flatMap { k -> byDay[d.minusDays(k)].orEmpty() }.map { it.anxiety!!.toDouble() }
-        out[d] = if (v.size >= ROLLING_MIN) median(v) else null
+        out[d] = rollingMedian((0L until ROLLING_DAYS.toLong()).flatMap { k -> byDay[d.minusDays(k)].orEmpty() })
     }
     return out
 }
 
+private fun rollingMedian(window: List<Entry>): Double? =
+    window.map { it.anxiety!!.toDouble() }.let { if (it.size >= ROLLING_MIN) median(it) else null }
+
+/** Rolling baseline (see [rollingBaselines]) for the single day [day], using only [entries] up to and including that day. */
+fun rollingBaselineOn(entries: List<Entry>, day: LocalDate): Double? {
+    val from = day.minusDays(ROLLING_DAYS - 1L)
+    return rollingMedian(entries.filter {
+        val d = it.dateTime.toLocalDate()
+        it.anxiety != null && it.isPrompted() && !d.isBefore(from) && !d.isAfter(day)
+    })
+}
+
+/** Spike rule fallback when there is no rolling baseline yet (fewer than [ROLLING_MIN] check-ins in the past week). */
+const val SPIKE_ABSOLUTE = 5.0
+
+private fun spikeLimit(rolling: Double?): Double = rolling?.plus(3.0) ?: SPIKE_ABSOLUTE
+
 /**
- * Recovery from hard moments. [episodes] = manual spikes (a manual rating >= the rolling baseline + 3, see
- * [rollingBaselines]; baseline falls back to the model's); [observed] of them got back to baseline + 1 or lower within
+ * Rating at which [at] counts as a spike: its day's rolling baseline (from [history]) + 3, or [SPIKE_ABSOLUTE] (5) while
+ * there is no rolling baseline.
+ */
+fun spikeThreshold(history: List<Entry>, at: Entry): Double = spikeLimit(rollingBaselineOn(history, at.dateTime.toLocalDate()))
+
+/** A spike is a manual rating >= [spikeThreshold]. Shared by recovery stats, follow-ups and the "what helped?" prompt. */
+fun isSpike(history: List<Entry>, e: Entry): Boolean = e.isManual() && (e.anxiety ?: 0) >= spikeThreshold(history, e)
+
+/**
+ * Recovery from hard moments. [episodes] = manual spikes (see [isSpike]; recovery baseline falls back to the model's when there is no rolling one); [observed] of them got back to baseline + 1 or lower within
  * 6 h ([censored] never did). [medianMin] = median minutes to get there (null when fewer than 3 observed); [spikeMedian] /
  * [baseMedian] = typical spike height and baseline at spike time; [withTool]/[without] = median minutes with / without
  * a coping tool (null when fewer than 3 observed episodes on either side); [weekly] = half-life by week (>= 2 weeks, else empty);
@@ -420,7 +444,7 @@ fun computeRecovery(entries: List<Entry>, model: CurveModel, history: List<Entry
     val rated = entries.filter { it.anxiety != null }.sortedBy { it.ts }
     val rolling = rollingBaselines(history)
     fun baseAt(e: Entry): Double = rolling[e.dateTime.toLocalDate()] ?: model.baseline.at(e.minuteOfDay().toDouble())
-    val spikes = rated.filter { it.isManual() && it.anxiety!! >= baseAt(it) + 3.0 }
+    val spikes = rated.filter { it.isManual() && it.anxiety!! >= spikeLimit(rolling[it.dateTime.toLocalDate()]) }
     val obs = ArrayList<RecoveryObs>()
     val times = ArrayList<Pair<Entry, Double?>>()   // spike, minutes to recovery (null = censored)
     for ((i, s) in spikes.withIndex()) {

@@ -128,12 +128,12 @@ object Prompts {
     }
 
     /**
-     * A manual entry [spike] with anxiety >= 5 was saved: drops pending follow-ups of earlier series and schedules
+     * A manual entry [spike] that is a spike (see [isSpike]) was saved: drops pending follow-ups of earlier series and schedules
      * follow-ups at +30/+90/+240 min, skipping times outside 07:00-22:30, on paused days or already in the past.
      */
     fun startFollowups(ctx: Context, spike: Entry, now: Long = System.currentTimeMillis()) {
         Store.init(ctx)
-        if (!Store.followupsOn || !spike.isManual() || (spike.anxiety ?: 0) < 5) return
+        if (!Store.followupsOn || !spike.isManual() || !isSpike(Store.entries.value, spike)) return
         val sid = seriesOf(followupId(spike.dateTime, 0))
         dropFollowups(ctx, keep = sid)
         FOLLOWUP_MIN.forEachIndexed { k, min ->

@@ -543,7 +543,7 @@ object Store {
         val ts = maxOf(System.currentTimeMillis(), (_entries.value.lastOrNull()?.ts ?: 0L) + 1)
         val e = entryFrom(d, emptyList(), ts)
         add(e)   // persists, enqueues CsvSync and refreshes the widget
-        if (n >= 5) Prompts.startFollowups(ctx, e)
+        Prompts.startFollowups(ctx, e)   // no-op unless e is a spike
         return e
     }
 

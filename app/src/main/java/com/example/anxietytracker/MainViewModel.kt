@@ -191,7 +191,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val ts = a?.ts ?: newTs()
         val e = Store.entryFrom(d, orderedCauses(), ts, if (a != null) a.offsetMin else localOffsetMin(ts), a?.joy)
             .copy(after = a?.after, tools = a?.tools ?: emptyList(), source = a?.source ?: SOURCE_MANUAL, promptId = a?.promptId)
-        val spike = e.isManual() && n >= 5 && (a?.anxiety ?: 0) < 5   // starts a follow-up series (manual entries only)
+        val hist = Store.entries.value
+        val spike = isSpike(hist, e) && (a == null || !isSpike(hist, a))   // starts a follow-up series (manual entries only)
         if (a == null) {
             Store.add(e)
             arm(e)
@@ -240,14 +241,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Highest manual rating >= 5 in the 8 h before [e] when [e] is at least 2 below it AND strictly lower than the
+     * Highest manual spike (see [isSpike]) in the 8 h before [e] when [e] is at least 2 below it AND strictly lower than the
      * most recent manual rating in that window (so a rise after the drop, e.g. 8, 3, then 6, does not count), else null
      * ("what helped?" trigger).
      */
     fun spikeBefore(e: Entry): Int? {
         val a = e.anxiety ?: return null
-        val prior = Store.entries.value.filter { it.isManual() && it.ts < e.ts && e.ts - it.ts <= 8 * 3_600_000L && it.anxiety != null }
-        val sp = prior.filter { it.anxiety!! >= 5 }.maxOfOrNull { it.anxiety!! } ?: return null
+        val all = Store.entries.value
+        val prior = all.filter { it.isManual() && it.ts < e.ts && e.ts - it.ts <= 8 * 3_600_000L && it.anxiety != null }
+        val sp = prior.filter { isSpike(all, it) }.maxOfOrNull { it.anxiety!! } ?: return null
         val last = prior.maxByOrNull { it.ts }?.anxiety
         if (last != null && a >= last) return null
         return sp.takeIf { a <= it - 2 }

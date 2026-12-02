@@ -65,6 +65,7 @@ fun whatChanged(
     val out = ArrayList<String>()
     val md = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
 
+    var dropped = false
     val weeks = weeklyMeans(model.dailyMean)
     if (weeks.size >= 3) {
         val last = weeks.last()
@@ -77,6 +78,7 @@ fun whatChanged(
         val a = if (usePrompted) pf.map { it.anxiety!!.toDouble() }.average() else from.second
         val b = if (usePrompted) pl.map { it.anxiety!!.toDouble() }.average() else last.second
         val whenLast = if (last.first == weekStart(today)) "this week" else "in the week of ${last.first.format(md)}"
+        dropped = a - b >= 0.4
         out += if (abs(b - a) < 0.4) "Your weekly average has held steady around ${f1(b)}."
         else "Your weekly average went from ${f1(a)} (week of ${from.first.format(md)}) to ${f1(b)} $whenLast."
     }
@@ -107,7 +109,7 @@ fun whatChanged(
     if (oldest != null && !oldest.isAfter(today.minusDays(27)) && total > 0) {
         val recent = (0L until 14L).sumOf { manual[today.minusDays(it)] ?: 0 }
         val prior = (14L until 28L).sumOf { manual[today.minusDays(it)] ?: 0 }
-        if (prior > 0 && recent < 0.6 * prior && answered < 0.7 * total)
+        if (dropped && prior > 0 && recent < 0.6 * prior && answered < 0.7 * total)
             out += "You're logging less, so some of this drop may just be fewer check-ins on good days."
     }
 
