@@ -40,6 +40,9 @@ data class Insights(
  */
 class HardWindow(val start: Int, val width: Int, val label: String, val avg: Double, val lift: Double, val days: Int)
 
+/** Minimum entries (days, in the modeled patterns) in each group before a factor row (caffeine, food, sleep...) is shown. */
+const val FACTOR_MIN_N = 20
+
 /** Typographic minus (U+2212). */
 const val MINUS = "−"
 
@@ -103,7 +106,7 @@ fun computeInsights(all: List<Entry>): Insights {
 
     fun vals(p: (Entry) -> Boolean): List<Int> = data.filter(p).map { it.anxiety!! }
     fun cmp(label: String, a: List<Int>, b: List<Int>): DiffRow? =
-        if (a.size >= 3 && b.size >= 3) DiffRow(label, a.size + b.size, a.average() - b.average(), spread = a.map { it - b.average() }) else null
+        if (a.size >= FACTOR_MIN_N && b.size >= FACTOR_MIN_N) DiffRow(label, a.size + b.size, a.average() - b.average(), spread = a.map { it - b.average() }) else null
 
     // Day-level alcohol/cannabis: latest answered entry of each calendar day.
     fun dayFlag(pick: (Entry) -> Boolean?): Map<Long, Boolean> =

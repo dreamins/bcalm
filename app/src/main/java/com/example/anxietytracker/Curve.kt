@@ -348,7 +348,7 @@ private fun curvePatterns(es: Map<LocalDate, List<Entry>>, gp: Map<LocalDate, Li
             if (a.isNotEmpty()) yes += a.average()
             if (b.isNotEmpty()) no += b.average()
         }
-        return if (yes.size >= 3 && no.size >= 3) DiffRow(label, yes.size + no.size, yes.average() - no.average(), spread = yes.map { it - no.average() }) else null
+        return if (yes.size >= FACTOR_MIN_N && no.size >= FACTOR_MIN_N) DiffRow(label, yes.size + no.size, yes.average() - no.average(), spread = yes.map { it - no.average() }) else null
     }
     fun entryFlag(pick: (Entry) -> Boolean?): (LocalDate, List<Entry>, Int) -> Boolean? = { _, de, k -> if (k < 0) null else pick(de[k]) }
     fun dayLevel(m: Map<LocalDate, Boolean>, shift: Long = 0): (LocalDate, List<Entry>, Int) -> Boolean? = { d, _, _ -> m[d.minusDays(shift)] }
@@ -370,29 +370,66 @@ private fun curvePatterns(es: Map<LocalDate, List<Entry>>, gp: Map<LocalDate, Li
 /** One rating after a spike: [hours] since it, anxiety [value], and whether it came from a follow-up. */
 class RecoveryObs(val hours: Float, val value: Int, val followup: Boolean)
 
+/** One ISO week ([start] = Monday): median check-in [baseline], [spikes] count, [medianRecoveryMin] (null when not enough data). */
+class WeekSummary(val start: LocalDate, val baseline: Double?, val spikes: Int, val medianRecoveryMin: Double?)
+
+/** Days of the rolling baseline window (ending on the day itself) and the check-ins it needs. */
+const val ROLLING_DAYS = 7
+const val ROLLING_MIN = 5
+
 /**
- * Recovery from hard moments. [episodes] = manual spikes (>= 5); [observed] of them got back within baseline + 1
- * ([censored] never did). [medianMin] = median minutes to get there (null when fewer than 3 observed); [spikeMedian] /
+ * Rolling baseline per day: median of prompted check-in ratings (follow-ups and recalled entries excluded) in the
+ * [ROLLING_DAYS] days ending that day, null when fewer than [ROLLING_MIN] such ratings. Covers every date from the first
+ * to the last rated entry. Callers fall back to `model.baseline.at(minute)` for null days.
+ */
+fun rollingBaselines(entries: List<Entry>): Map<LocalDate, Double?> {
+    val rated = entries.filter { it.anxiety != null }
+    if (rated.isEmpty()) return emptyMap()
+    val byDay = rated.filter { it.isPrompted() }.groupBy { it.dateTime.toLocalDate() }
+    val first = rated.minOf { it.dateTime.toLocalDate().toEpochDay() }
+    val last = rated.maxOf { it.dateTime.toLocalDate().toEpochDay() }
+    val out = HashMap<LocalDate, Double?>()
+    for (ep in first..last) {
+        val d = LocalDate.ofEpochDay(ep)
+        val v = (0L until ROLLING_DAYS.toLong()).flatMap { k -> byDay[d.minusDays(k)].orEmpty() }.map { it.anxiety!!.toDouble() }
+        out[d] = if (v.size >= ROLLING_MIN) median(v) else null
+    }
+    return out
+}
+
+/**
+ * Recovery from hard moments. [episodes] = manual spikes (a manual rating >= the rolling baseline + 3, see
+ * [rollingBaselines]; baseline falls back to the model's); [observed] of them got back to baseline + 1 or lower within
+ * 6 h ([censored] never did). [medianMin] = median minutes to get there (null when fewer than 3 observed); [spikeMedian] /
  * [baseMedian] = typical spike height and baseline at spike time; [withTool]/[without] = median minutes with / without
- * a coping tool (null when fewer than 3 observed episodes on either side); [weekly] = half-life by week (>= 2 weeks, else empty).
+ * a coping tool (null when fewer than 3 observed episodes on either side); [weekly] = half-life by week (>= 2 weeks, else empty);
+ * [weeks] = last up to 6 ISO weeks with data (oldest first).
  */
 class Recovery(
     val episodes: Int, val observed: Int, val censored: Int, val medianMin: Double?,
     val spikeMedian: Double, val baseMedian: Double, val obs: List<RecoveryObs>,
     val withTool: Double?, val without: Double?, val weekly: List<Pair<LocalDate, Double>>,
+    val weeks: List<WeekSummary> = emptyList(),
 )
 
-fun computeRecovery(entries: List<Entry>, model: CurveModel): Recovery {
+/**
+ * [entries] = the range to analyse; [history] (default [entries]) = all entries, so the rolling baseline of the first days
+ * of the range can look back a week.
+ */
+fun computeRecovery(entries: List<Entry>, model: CurveModel, history: List<Entry> = entries): Recovery {
     val rated = entries.filter { it.anxiety != null }.sortedBy { it.ts }
-    val spikes = rated.filter { it.isManual() && it.anxiety!! >= 5 }
+    val rolling = rollingBaselines(history)
+    fun baseAt(e: Entry): Double = rolling[e.dateTime.toLocalDate()] ?: model.baseline.at(e.minuteOfDay().toDouble())
+    val spikes = rated.filter { it.isManual() && it.anxiety!! >= baseAt(it) + 3.0 }
     val obs = ArrayList<RecoveryObs>()
     val times = ArrayList<Pair<Entry, Double?>>()   // spike, minutes to recovery (null = censored)
     for ((i, s) in spikes.withIndex()) {
         val next = spikes.getOrNull(i + 1)?.ts ?: Long.MAX_VALUE
         val day = s.dateTime.toLocalDate()
+        val sb = baseAt(s)
         val after = rated.filter { it.ts > s.ts && it.ts < next && it.ts - s.ts <= 6 * 3_600_000L && it.dateTime.toLocalDate() == day }
         after.forEach { obs += RecoveryObs((it.ts - s.ts) / 3_600_000f, it.anxiety!!, it.isFollowup()) }
-        val back = after.firstOrNull { it.anxiety!! <= model.baseline.at(it.minuteOfDay().toDouble()) + 1.0 }
+        val back = after.firstOrNull { it.anxiety!! <= sb + 1.0 }
         times += s to back?.let { (it.ts - s.ts) / 60000.0 }
     }
     val done = times.filter { it.second != null }
@@ -400,9 +437,19 @@ fun computeRecovery(entries: List<Entry>, model: CurveModel): Recovery {
     val tool = done.filter { it.first.tools.isNotEmpty() || it.first.after != null }
     val noTool = done.filter { it.first.tools.isEmpty() && it.first.after == null }
     val weekly = weeklyHalfLives(entries, model.baseline).let { if (it.size >= 2) it.takeLast(4) else emptyList() }
+
+    fun weekOf(d: LocalDate) = d.minusDays(d.dayOfWeek.value - 1L)
+    val promptedByWeek = rated.filter { it.isPrompted() }.groupBy { weekOf(it.dateTime.toLocalDate()) }
+    val spikesByWeek = times.groupBy { weekOf(it.first.dateTime.toLocalDate()) }
+    val weeks = rated.map { weekOf(it.dateTime.toLocalDate()) }.distinct().sorted().takeLast(6).map { w ->
+        val pv = promptedByWeek[w].orEmpty().map { it.anxiety!!.toDouble() }
+        val sp = spikesByWeek[w].orEmpty()
+        val rec = sp.mapNotNull { it.second }
+        WeekSummary(w, if (pv.size >= 5) median(pv) else null, sp.size, if (rec.size >= 2) median(rec) else null)
+    }
     return Recovery(spikes.size, done.size, times.size - done.size, med(done),
         if (spikes.isEmpty()) 0.0 else median(spikes.map { it.anxiety!!.toDouble() }),
-        if (spikes.isEmpty()) 0.0 else median(spikes.map { model.baseline.at(it.minuteOfDay().toDouble()) }), obs,
+        if (spikes.isEmpty()) 0.0 else median(spikes.map { baseAt(it) }), obs,
         if (tool.size >= 3 && noTool.size >= 3) med(tool) else null,
-        if (tool.size >= 3 && noTool.size >= 3) med(noTool) else null, weekly)
+        if (tool.size >= 3 && noTool.size >= 3) med(noTool) else null, weekly, weeks)
 }

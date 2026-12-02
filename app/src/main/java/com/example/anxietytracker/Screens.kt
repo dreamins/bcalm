@@ -1122,7 +1122,7 @@ fun ChartScreen(vm: MainViewModel) {
     var view by remember { mutableIntStateOf(Store.chartView) }
     var modeled by remember { mutableStateOf(Store.chartModeled) }
     val curve = remember(all, prompts, range) { buildCurve(all.filter { it.ts >= cutoff }, prompts.filter { it.scheduledTs >= cutoff }) }
-    val recovery = remember(all, range) { computeRecovery(all.filter { it.ts >= cutoff }, curve) }
+    val recovery = remember(all, range) { computeRecovery(all.filter { it.ts >= cutoff }, curve, all) }
     val rangeRated = remember(all, range) { all.filter { it.anxiety != null && it.ts >= cutoff } }
     val showModeled = modeled
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -1269,6 +1269,8 @@ fun ChartScreen(vm: MainViewModel) {
                             else "$pOther other causes on too few days",
                         Modifier.padding(top = 8.dp))
                 }
+                if (pFactors.isEmpty()) Caption("Factors like caffeine, food or sleep show up once each side has at least $FACTOR_MIN_N ${if (showModeled) "days" else "entries"}.",
+                    Modifier.padding(top = 8.dp))
                 Caption(if (showModeled) "From the modeled curve: time attributed to each cause compared with the rest of that day, each day counted once. Factors: time with vs without. $PATTERN_BARS_NOTE"
                         else "Causes: average anxiety compared with the rest of the same day, each day counted once. Factors: compared with the opposite case. $PATTERN_BARS_NOTE",
                     Modifier.padding(top = 6.dp))
@@ -1403,12 +1405,21 @@ private fun RecoveryCard(r: Recovery, half: Double, fits: Int, answered: Int, to
             StatTile("Spikes", "${r.episodes}", Modifier.weight(1f))
         }
         if (r.censored > 0) Caption("${r.censored} of ${r.episodes} spikes were not rated back near baseline within 6 h.")
+        Caption("A spike is a rating you logged yourself that is 3 or more above your baseline (median of the past week's check-ins).")
         RecoveryChart(r, half, Modifier.fillMaxWidth().height(140.dp))
         Caption("Line: modeled fade from a typical spike. Dots: how you actually rated after each spike.")
         if (total > 0) Caption("Answered $answered of $total follow-ups.")
         if (r.weekly.size >= 2) {
             val f = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
             Caption("Fade half-life by week: " + r.weekly.joinToString(" · ") { "${it.first.format(f)} ${"%.1f".format(it.second)} h" })
+        }
+        if (r.weeks.size >= 2) {
+            val f = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
+            Caption("By week:")
+            r.weeks.forEach { w ->
+                Caption("${w.start.format(f)} · baseline ${w.baseline?.let { "%.1f".format(it) } ?: "–"} · " +
+                    "${w.spikes} ${if (w.spikes == 1) "spike" else "spikes"} · back in ${w.medianRecoveryMin?.let { fmtHours(it) } ?: "–"}")
+            }
         }
         if (r.withTool != null && r.without != null)
             Caption("With a coping tool: back near baseline in ${fmtHours(r.withTool)}; without: ${fmtHours(r.without)}.")
