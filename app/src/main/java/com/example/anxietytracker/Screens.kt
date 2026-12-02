@@ -67,6 +67,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -77,6 +78,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.drawText
@@ -1132,6 +1134,14 @@ fun ChartScreen(vm: MainViewModel) {
             ScreenTitle("Chart")
             RangeTrack(listOf("7d", "30d", "All"), ranges.indexOf(range)) { range = ranges[it] }
         }
+        val shownFactors = if (showModeled) curve.patterns.factors else ins.factors
+        val changed = remember(all, prompts, range, curve, recovery, ins, shownFactors, checkins) {
+            whatChanged(rangeRated, all, curve, recovery, ins, shownFactors, checkins.answered, checkins.total)
+        }
+        SectionCard {
+            CardHeader("What changed")
+            changed.forEach { Text(it, fontSize = 15.sp, lineHeight = 22.sp) }
+        }
         Segmented(listOf("Time of day", "Since waking", "Over time"), view, Modifier.fillMaxWidth(),
             allowClear = false) {
             if (it != null) { view = it; Store.chartView = it }
@@ -1226,10 +1236,10 @@ fun ChartScreen(vm: MainViewModel) {
                 Caption("Hours since waking, for the ${ins.wakeCount} entries with a wake time. Bars are the average of logged moments in each hour; red and green lines are the 90th and 10th percentile; dots are single entries.")
             } else if (showModeled) {
                 TimeSeriesChart(data, range, Modifier.fillMaxWidth().height(220.dp), curve.dailyBand)
-                Caption("Date. Bold line is each day's worst stretch (the level of its worst 10%); thin line is the day's time-weighted average; dots are your ratings.")
+                Caption("Date. Bold line is the weekly average (weeks with at least 3 days); faint line is each day's worst stretch (the level of its worst 10%); thin grey line is the day's time-weighted average; dots are your ratings.")
             } else {
                 TimeSeriesChart(data, range, Modifier.fillMaxWidth().height(220.dp))
-                Caption("Date. Line is the average of logged moments; red and green lines are the daily 90th and 10th percentile; dots are single entries.")
+                Caption("Date. Bold line is the weekly average (weeks with at least 3 days); faint line is the daily average of logged moments; red and green lines are the daily 90th and 10th percentile; dots are single entries.")
             }
             if (view == 2) {
                 SectionHeader("Hours above 5 per day")
@@ -1439,13 +1449,10 @@ private fun RecoveryChart(r: Recovery, half: Double, modifier: Modifier) {
         val l = 28.dp.toPx(); val b = 24.dp.toPx(); val top0 = 8.dp.toPx(); val rr = 8.dp.toPx()
         val w = size.width - l - rr; val h = size.height - top0 - b
         fun x(hr: Float) = l + w * hr / 6f
-        fun y(a: Float) = top0 + h * (1 - a / 10f)
+        val hiY = yTop(r.obs.map { it.value.toDouble() } + listOf(r.baseMedian, r.spikeMedian))
+        fun y(a: Float) = top0 + h * (1 - a.coerceIn(0f, hiY) / hiY)
         val style = TextStyle(color = t.secondary, fontSize = 10.sp)
-        for (a in listOf(1, 5, 10)) {
-            if (a > 1) drawLine(grid, Offset(l, y(a.toFloat())), Offset(l + w, y(a.toFloat())), 1.dp.toPx())
-            val m = measurer.measure("$a", style)
-            drawText(m, topLeft = Offset(l - m.size.width - 6.dp.toPx(), y(a.toFloat()) - m.size.height / 2f))
-        }
+        drawYGrid(measurer, style, grid, l, w, hiY) { y(it) }
         for (hr in 0..6) {
             val m = measurer.measure("${hr}h", style)
             drawText(m, topLeft = Offset((x(hr.toFloat()) - m.size.width / 2f).coerceIn(l - 4.dp.toPx(), size.width - m.size.width.toFloat()), top0 + h + 6.dp.toPx()))
@@ -1580,13 +1587,10 @@ fun HourOfDayChart(
         val hi = fixedHi ?: minOf(24, ((maxOf(21, (hours.maxOrNull() ?: 21) + 1) + 2) / 3) * 3)
         val span = (hi - lo).toFloat()
         fun x(hr: Float) = l + w * (hr - lo) / span
-        fun y(a: Float) = top0 + h * (1 - a / 10f)   // baseline = 0, top = 10
+        val hiY = yTop(data.map { it.anxiety!!.toDouble() })
+        fun y(a: Float) = top0 + h * (1 - a.coerceIn(0f, hiY) / hiY)   // baseline = 0, top = hiY
         val style = TextStyle(color = txt, fontSize = 10.sp)
-        for (a in listOf(1, 5, 10)) {
-            if (a > 1) drawLine(grid, Offset(l, y(a.toFloat())), Offset(l + w, y(a.toFloat())), 1.dp.toPx())
-            val m = measurer.measure("$a", style)
-            drawText(m, topLeft = Offset(l - m.size.width - 6.dp.toPx(), y(a.toFloat()) - m.size.height / 2f))
-        }
+        drawYGrid(measurer, style, grid, l, w, hiY) { y(it) }
         var hr = lo
         while (hr < hi) {
             val m = measurer.measure(label(hr), style)
@@ -1661,13 +1665,11 @@ fun CurveChart(
         val (lo, hi) = curveAxis(data, profile, xOf, fixedLo, fixedHi)
         val span = (hi - lo).toFloat()
         fun x(hr: Float) = l + w * (hr - lo) / span
-        fun y(a: Float) = top0 + h * (1 - a / 10f)   // baseline = 0, top = 10
+        val hiY = yTop(data.map { it.anxiety!!.toDouble() } + profile.filterNotNull().map { it.mean } +
+            lines.flatMap { ln -> ln.pts.map { it.second.toDouble() } })
+        fun y(a: Float) = top0 + h * (1 - a.coerceIn(0f, hiY) / hiY)   // baseline = 0, top = hiY
         val style = TextStyle(color = txt, fontSize = 10.sp)
-        for (a in listOf(1, 5, 10)) {
-            if (a > 1) drawLine(grid, Offset(l, y(a.toFloat())), Offset(l + w, y(a.toFloat())), 1.dp.toPx())
-            val m = measurer.measure("$a", style)
-            drawText(m, topLeft = Offset(l - m.size.width - 6.dp.toPx(), y(a.toFloat()) - m.size.height / 2f))
-        }
+        drawYGrid(measurer, style, grid, l, w, hiY) { y(it) }
         var hr = lo
         while (hr < hi) {
             val m = measurer.measure(label(hr), style)
@@ -1755,6 +1757,16 @@ fun HardStrip(slots: List<HardSlot?>, lo: Int, hi: Int, modifier: Modifier) {
     }
 }
 
+/** Faint whole-number gridlines (at most 3, see [yTicks]) with small labels for an axis 0..[hi]; [y] maps a value to pixels. */
+private fun DrawScope.drawYGrid(measurer: TextMeasurer, style: TextStyle, grid: Color, l: Float, w: Float, hi: Float, y: (Float) -> Float) {
+    for (a in yTicks(hi)) {
+        val py = y(a.toFloat())
+        drawLine(grid, Offset(l, py), Offset(l + w, py), 1.dp.toPx())
+        val m = measurer.measure("$a", style)
+        drawText(m, topLeft = Offset(l - m.size.width - 6.dp.toPx(), py - m.size.height / 2f))
+    }
+}
+
 /** Bars of modeled hours above 5 per day, on the same date axis as [TimeSeriesChart] (same [data] and [range]). */
 @Composable
 fun HoursAboveChart(hours: Map<LocalDate, Double>, data: List<Entry>, range: Int, modifier: Modifier) {
@@ -1793,7 +1805,7 @@ fun HoursAboveChart(hours: Map<LocalDate, Double>, data: List<Entry>, range: Int
     }
 }
 
-/** Daily-average line (accent) over faint dots for single entries, on a date axis. */
+/** Bold weekly-average line (accent) over a faint daily-average line and faint dots for single entries, on a date axis with a data-fitted y axis ([yTop]). */
 @Composable
 fun TimeSeriesChart(data: List<Entry>, range: Int, modifier: Modifier, band: Map<LocalDate, Triple<Double, Double, Double>>? = null) {
     val measurer = rememberTextMeasurer()
@@ -1802,6 +1814,7 @@ fun TimeSeriesChart(data: List<Entry>, range: Int, modifier: Modifier, band: Map
     val baseline = tk.cardBorder
     val dot = tk.secondary.copy(alpha = 0.45f)
     val line = tk.accent
+    val faint = line.copy(alpha = 0.4f)
     val txt = tk.secondary
     val fmt = remember { DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()) }
     Canvas(modifier) {
@@ -1818,13 +1831,10 @@ fun TimeSeriesChart(data: List<Entry>, range: Int, modifier: Modifier, band: Map
         val t1 = today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
         val span = (t1 - t0).toFloat()
         fun x(ts: Long) = l + w * (ts - t0) / span
-        fun y(a: Float) = t + h * (1 - a / 10f)   // baseline = 0, top = 10
+        val hiY = yTop(data.map { it.anxiety!!.toDouble() } + (band?.values?.flatMap { listOf(it.first, it.second) } ?: emptyList()))
+        fun y(a: Float) = t + h * (1 - a.coerceIn(0f, hiY) / hiY)   // baseline = 0, top = hiY
         val style = TextStyle(color = txt, fontSize = 10.sp)
-        for (a in listOf(1, 5, 10)) {
-            if (a > 1) drawLine(grid, Offset(l, y(a.toFloat())), Offset(l + w, y(a.toFloat())), 1.dp.toPx())
-            val m = measurer.measure("$a", style)
-            drawText(m, topLeft = Offset(l - m.size.width - 6.dp.toPx(), y(a.toFloat()) - m.size.height / 2f))
-        }
+        drawYGrid(measurer, style, grid, l, w, hiY) { y(it) }
         val days = (today.toEpochDay() - first.toEpochDay() + 1).toInt()
         val step = (days + 4) / 5
         var d = 0
@@ -1847,9 +1857,21 @@ fun TimeSeriesChart(data: List<Entry>, range: Int, modifier: Modifier, band: Map
         }
         if (pts.size > 1) {
             val path = Path().apply { moveTo(pts[0].x, pts[0].y); pts.drop(1).forEach { lineTo(it.x, it.y) } }
-            drawPath(path, line, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawPath(path, faint, style = Stroke(1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
-        pts.forEach { drawCircle(line, 3.dp.toPx(), it) }
+        pts.forEach { drawCircle(faint, 2.dp.toPx(), it) }
+        // Weekly average: mean of the day values of each ISO week with >= 3 days, plotted at mid-week (kept inside the axis).
+        val dayMeans = if (band != null) band.mapValues { it.value.first }
+            else data.groupBy { it.dateTime.toLocalDate() }.mapValues { (_, es) -> es.map { it.anxiety!!.coerceIn(1, 10) }.average() }
+        val wk = weeklyMeans(dayMeans).map { (mon, v) ->
+            val mid = mon.plusDays(3).let { if (it.isBefore(first)) first else if (it.isAfter(today)) today else it }
+            Offset(x(mid.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()), y(v.toFloat()))
+        }
+        if (wk.size > 1) {
+            val path = Path().apply { moveTo(wk[0].x, wk[0].y); wk.drop(1).forEach { lineTo(it.x, it.y) } }
+            drawPath(path, line, style = Stroke(3.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+        wk.forEach { drawCircle(line, 4.dp.toPx(), it) }
         if (band != null) {
             val mq = band.toSortedMap().map { (day, b) ->
                 Offset(x(day.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()), y(b.first.toFloat()))
@@ -1858,10 +1880,11 @@ fun TimeSeriesChart(data: List<Entry>, range: Int, modifier: Modifier, band: Map
                 val path = Path().apply { moveTo(mq[0].x, mq[0].y); mq.drop(1).forEach { lineTo(it.x, it.y) } }
                 drawPath(path, txt, style = Stroke(1.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
-            val ls = TextStyle(color = line, fontSize = 10.sp)
-            val m1 = measurer.measure("worst stretch", ls)
-            drawText(m1, topLeft = Offset(l + 6.dp.toPx(), t))
-            drawText(measurer.measure("daily average", style), topLeft = Offset(l + 14.dp.toPx() + m1.size.width, t))
+            val m0 = measurer.measure("weekly average", TextStyle(color = line, fontSize = 10.sp))
+            drawText(m0, topLeft = Offset(l + 6.dp.toPx(), t))
+            val m1 = measurer.measure("worst stretch", TextStyle(color = faint, fontSize = 10.sp))
+            drawText(m1, topLeft = Offset(l + 14.dp.toPx() + m0.size.width, t))
+            drawText(measurer.measure("daily average", style), topLeft = Offset(l + 22.dp.toPx() + m0.size.width + m1.size.width, t))
             drawLine(baseline, Offset(l, y(0f)), Offset(l + w, y(0f)), 1.dp.toPx())
             return@Canvas
         }
