@@ -642,18 +642,13 @@ fun LogScreen(vm: MainViewModel, snack: SnackbarHostState) {
 private fun TodayCard(d: Draft, entries: List<Entry>, expanded: Boolean, onToggle: () -> Unit, vm: MainViewModel) {
     val t = MaterialTheme.bcalm
     var showTime by remember { mutableStateOf(false) }
-    var otherDose by remember { mutableStateOf(false) }
-    val dose by vm.medDose.collectAsStateWithLifecycle()
-    val unit = Store.medUnit
-    // Quick picks: the current dose plus the most recently used ones, smallest first.
-    val doseOptions = remember(entries, dose) {
-        (listOfNotNull(dose) + entries.asReversed().mapNotNull { it.medDose }).distinct().take(4).sorted()
-    }
+    val meds by vm.meds.collectAsStateWithLifecycle()
     val summary = listOfNotNull(
         d.wakeMin?.let { "Woke ${fmtMin(it)}" } ?: "Woke —",
         d.sleep?.let { "Slept $it/5" } ?: "Slept —",
         d.exercise?.let { if (it) "Exercised" else "No exercise" } ?: "Exercise —",
-        dose?.let { "Med " + fmtDose(it, unit) },
+        meds.filter { it.dose != null }.joinToString(" · ") { (it.name.ifBlank { "Med" }) + " " + fmtDose(it.dose!!, it.unit) }
+            .ifEmpty { null },
         if (d.nightSweats == true) "Night sweats" else null,
         if (d.alcohol == true) "Alcohol" else null,
         if (d.cannabis == true) "Cannabis" else null,
@@ -694,18 +689,31 @@ private fun TodayCard(d: Draft, entries: List<Entry>, expanded: Boolean, onToggl
                 LabeledRow("Cannabis") {
                     Segmented(YES_NO, boolToIdx(d.cannabis), Modifier.width(112.dp)) { vm.setCannabis(idxToBool(it)) }
                 }
-                LabeledRow(if (unit.isBlank()) "Med dose" else "Med dose ($unit)") {
-                    if (doseOptions.isNotEmpty()) {
-                        Segmented(doseOptions.map { fmtNum(it) }, doseOptions.indexOf(dose).takeIf { it >= 0 },
-                            Modifier.width((52 * doseOptions.size).dp)) { i -> vm.setMedDose(i?.let { doseOptions[it] }) }
-                    }
-                    TextButton(onClick = { otherDose = true }) { Text(if (doseOptions.isEmpty()) "Set" else "Other") }
-                }
+                meds.forEachIndexed { i, m -> MedDoseRow(i, m, entries, vm) }
             }
         }
     }
     if (showTime) TimeDialog(d.wakeMin, { showTime = false }) { vm.setWake(it); showTime = false }
-    if (otherDose) DoseDialog(dose, unit, { otherDose = false }) { vm.setMedDose(it); otherDose = false }
+}
+
+/** Dose row of medication [i]: quick picks from its current and most recent doses, plus "Other". */
+@Composable
+private fun MedDoseRow(i: Int, med: MedSetting, entries: List<Entry>, vm: MainViewModel) {
+    var otherDose by remember { mutableStateOf(false) }
+    val dose = med.dose
+    // Quick picks: the current dose plus the most recently used ones, smallest first.
+    val doseOptions = remember(entries, dose) {
+        (listOfNotNull(dose) + entries.asReversed().mapNotNull { e -> e.meds.getOrNull(i)?.dose }).distinct().take(4).sorted()
+    }
+    val label = med.name.ifBlank { "Med dose" }
+    LabeledRow(if (med.unit.isBlank()) label else "$label (${med.unit})") {
+        if (doseOptions.isNotEmpty()) {
+            Segmented(doseOptions.map { fmtNum(it) }, doseOptions.indexOf(dose).takeIf { it >= 0 },
+                Modifier.width((52 * doseOptions.size).dp)) { k -> vm.setMedDose(i, k?.let { doseOptions[it] }) }
+        }
+        TextButton(onClick = { otherDose = true }) { Text(if (doseOptions.isEmpty()) "Set" else "Other") }
+    }
+    if (otherDose) DoseDialog(dose, med.unit, { otherDose = false }) { vm.setMedDose(i, it); otherDose = false }
 }
 
 @Composable
@@ -1307,13 +1315,13 @@ fun ChartScreen(vm: MainViewModel) {
                     }
                 }
             }
-            if (joy.doses.isNotEmpty()) {
+            for (g in joy.doses) {
                 SectionCard {
-                    CardHeader("Calm or flat?", "by medication dose")
-                    DoseGrid(joy.doses)
+                    CardHeader("Calm or flat?", if (g.med == MED_FALLBACK_NAME) "by medication dose" else "by ${g.med} dose")
+                    DoseGrid(g.rows)
                     Caption("Calm: anxiety down, joy holds at 3–5. Flat: anxiety down, joy drifts to 1–2. Plain averages, not a diagnosis.")
-                    Caption(joy.doses.joinToString(" / ") { "${it.anxN}" } + " anxiety and " +
-                        joy.doses.joinToString(" / ") { "${it.joyN}" } + " joy entries.")
+                    Caption(g.rows.joinToString(" / ") { "${it.anxN}" } + " anxiety and " +
+                        g.rows.joinToString(" / ") { "${it.joyN}" } + " joy entries.")
                 }
             }
         }
@@ -1954,7 +1962,8 @@ fun HistoryScreen(vm: MainViewModel, snack: SnackbarHostState) {
             val sleep = g.rows.firstNotNullOfOrNull { it.sleep }
             // Medication is a background setting, so it describes the day rather than any one entry.
             val med = g.rows.asReversed()
-                .mapNotNull { e -> e.medLabel?.let { listOfNotNull(e.medName, it).joinToString(" ") } }.distinct()
+                .mapNotNull { e -> e.meds.mapNotNull { m -> m.doseLabel?.let { listOfNotNull(m.name, it).joinToString(" ") } }
+                    .takeIf { it.isNotEmpty() }?.joinToString(" + ") }.distinct()
                 .takeIf { it.isNotEmpty() }?.joinToString(" → ", prefix = "Med ")
             val sweats = g.rows.firstNotNullOfOrNull { it.nightSweats }
             val alcohol = g.rows.firstNotNullOfOrNull { it.alcohol }
@@ -2043,12 +2052,7 @@ fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit) {
     var personLabel by remember(supportVer) { mutableStateOf(Store.personLabel) }
     var personNumber by remember(supportVer) { mutableStateOf(Store.personNumber) }
     var customStep by remember(supportVer) { mutableStateOf(Store.customStep) }
-    var medName by remember(supportVer) { mutableStateOf(Store.medName) }
-    var unit by remember(supportVer) { mutableStateOf(Store.medUnit) }
-    var unitMenu by remember { mutableStateOf(false) }
-    var doseText by remember(supportVer) { mutableStateOf(Store.medDose.value?.let { fmtNum(it) } ?: "") }
-    var usualTime by remember(supportVer) { mutableStateOf(Store.medUsualTime) }
-    var showTime by remember { mutableStateOf(false) }
+    val meds by Store.meds.collectAsStateWithLifecycle()
     val syncUri by Store.syncUri.collectAsStateWithLifecycle()
     val syncState by Store.syncState.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
@@ -2140,36 +2144,11 @@ fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit) {
         }
 
         SettingsSection("Medication",
-            "Recorded with every entry. Change the dose here or under Today on the Log screen.") {
-            OutlinedTextField(value = medName, onValueChange = { medName = it.take(30); Store.medName = medName },
-                label = { Text("Name (optional)") }, singleLine = true, shape = SmallShape,
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
-            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(value = doseText, onValueChange = { v ->
-                    val t = v.replace(',', '.').filter { it.isDigit() || it == '.' }
-                    if (t.count { it == '.' } <= 1) { doseText = t.take(8); Store.setMedDose(doseText.toDoubleOrNull()) }
-                }, label = { Text("Dose") }, singleLine = true, shape = SmallShape,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier.weight(1f))
-                Box {
-                    OutlinedButton(onClick = { unitMenu = true }, shape = SmallShape,
-                        modifier = Modifier.height(56.dp).width(120.dp)) { Text("$unit ▾", maxLines = 1) }
-                    DropdownMenu(unitMenu, { unitMenu = false }) {
-                        MED_UNITS.forEach { u ->
-                            DropdownMenuItem(text = { Text(u) }, onClick = {
-                                unit = u; Store.medUnit = u; unitMenu = false
-                            })
-                        }
-                    }
-                }
+            "Recorded with every entry, up to $MAX_MEDS medications. Change doses here or under Today on the Log screen.") {
+            meds.forEachIndexed { i, _ ->
+                key(i, meds.size, supportVer) { MedFields(i, showHeading = meds.size > 1) }
             }
-            LabeledRow("Usual time") {
-                TextButton(onClick = { showTime = true }) { Text(usualTime?.let { fmtMin(it) } ?: "Set") }
-                if (usualTime != null) TextButton(onClick = { usualTime = null; Store.medUsualTime = null }) {
-                    Text("Clear")
-                }
-            }
+            if (meds.size < MAX_MEDS) TextButton(onClick = { Store.addMed() }) { Text("Add medication") }
         }
 
         SettingsSection("Causes", "The \"What's going on?\" list on the Log screen. Past entries keep their causes.") {
@@ -2307,9 +2286,53 @@ fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit) {
             confirmButton = { TextButton(onClick = { vm.removeCause(c); removingCause = null }) { Text("Remove") } },
             dismissButton = { TextButton(onClick = { removingCause = null }) { Text("Keep") } })
     }
+}
 
+/** Name, dose, unit and usual time fields of medication [i]; meds 2..4 also get a heading and a Remove button. */
+@Composable
+private fun MedFields(i: Int, showHeading: Boolean) {
+    val cur = Store.meds.value[i]
+    var medName by remember { mutableStateOf(cur.name) }
+    var unit by remember { mutableStateOf(cur.unit) }
+    var unitMenu by remember { mutableStateOf(false) }
+    var doseText by remember { mutableStateOf(cur.dose?.let { fmtNum(it) } ?: "") }
+    var usualTime by remember { mutableStateOf(cur.usualTime) }
+    var showTime by remember { mutableStateOf(false) }
+    if (showHeading) Row(Modifier.fillMaxWidth().padding(top = if (i == 0) 0.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Medication ${i + 1}", Modifier.weight(1f), fontSize = 14.sp, color = MaterialTheme.bcalm.secondary)
+        if (i > 0) TextButton(onClick = { Store.removeMed(i) }) { Text("Remove") }
+    }
+    OutlinedTextField(value = medName, onValueChange = { medName = it.take(30); Store.setMedName(i, medName) },
+        label = { Text("Name (optional)") }, singleLine = true, shape = SmallShape,
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(value = doseText, onValueChange = { v ->
+            val t = v.replace(',', '.').filter { it.isDigit() || it == '.' }
+            if (t.count { it == '.' } <= 1) { doseText = t.take(8); Store.setMedDose(i, doseText.toDoubleOrNull()) }
+        }, label = { Text("Dose") }, singleLine = true, shape = SmallShape,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.weight(1f))
+        Box {
+            OutlinedButton(onClick = { unitMenu = true }, shape = SmallShape,
+                modifier = Modifier.height(56.dp).width(120.dp)) { Text("$unit ▾", maxLines = 1) }
+            DropdownMenu(unitMenu, { unitMenu = false }) {
+                MED_UNITS.forEach { u ->
+                    DropdownMenuItem(text = { Text(u) }, onClick = {
+                        unit = u; Store.setMedUnit(i, u); unitMenu = false
+                    })
+                }
+            }
+        }
+    }
+    LabeledRow("Usual time") {
+        TextButton(onClick = { showTime = true }) { Text(usualTime?.let { fmtMin(it) } ?: "Set") }
+        if (usualTime != null) TextButton(onClick = { usualTime = null; Store.setMedUsualTime(i, null) }) {
+            Text("Clear")
+        }
+    }
     if (showTime) TimeDialog(usualTime ?: 480, { showTime = false }) {
-        usualTime = it; Store.medUsualTime = it; showTime = false
+        usualTime = it; Store.setMedUsualTime(i, it); showTime = false
     }
 }
 

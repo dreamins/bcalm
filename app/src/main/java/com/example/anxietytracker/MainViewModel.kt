@@ -29,7 +29,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val selectedCauses: StateFlow<Set<String>> = _causes
     val entries = Store.entries
     val causeList = Store.causeList
-    val medDose = Store.medDose
+    val meds = Store.meds
     val cards = Store.cards
 
     /** The entry just logged and still open for edits (null = next number tap creates a new entry). */
@@ -79,8 +79,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setNightSweats(v: Boolean?) = update { it.copy(nightSweats = v, nightSweatsDay = Store.today()) }
     fun setAlcohol(v: Boolean?) = update { it.copy(alcohol = v, alcoholDay = Store.today()) }
     fun setCannabis(v: Boolean?) = update { it.copy(cannabis = v, cannabisDay = Store.today()) }
-    fun setMedDose(v: Double?) {
-        Store.setMedDose(v)   // a setting only: neither logs an entry nor touches an open one
+    fun setMedDose(i: Int, v: Double?) {
+        Store.setMedDose(i, v)   // a setting only: neither logs an entry nor touches an open one
     }
 
     fun toggleCause(c: String) {

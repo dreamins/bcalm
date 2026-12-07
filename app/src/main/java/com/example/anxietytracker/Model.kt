@@ -37,6 +37,51 @@ data class Draft(
     )
 }
 
+/** Most medications tracked at once. */
+const val MAX_MEDS = 4
+
+/** One medication as recorded on an entry; [time] = minutes since midnight taken. */
+data class Med(val name: String? = null, val dose: Double? = null, val unit: String? = null, val time: Int? = null) {
+    val isBlank: Boolean get() = name == null && dose == null && unit == null && time == null
+    /** e.g. "5 mg"; null when no dose was recorded. */
+    val doseLabel: String? get() = dose?.let { fmtDose(it, unit) } ?: unit
+    /** e.g. "Lexapro 10 mg"; null when there is neither name nor dose. */
+    val label: String? get() = listOfNotNull(name, doseLabel).joinToString(" ").ifBlank { null }
+    /** Name used to group a medication's doses in Insights. */
+    val groupName: String get() = name?.takeIf { it.isNotBlank() } ?: MED_FALLBACK_NAME
+}
+
+const val MED_FALLBACK_NAME = "Medication"
+
+/** Legacy single-medication fields -> list of 0 or 1 medication. */
+fun legacyMeds(dose: Double?, time: Int?, unit: String?, name: String?): List<Med> =
+    Med(name, dose, unit, time).let { if (it.isBlank) emptyList() else listOf(it) }
+
+/**
+ * Compact text form of [meds] for entries.txt and the CSV `meds` column: meds joined by ';', each as
+ * name:dose:unit:time (time = minutes since midnight), every part URL-encoded and empty when unset.
+ */
+fun encodeMeds(meds: List<Med>): String = meds.joinToString(";") { m ->
+    listOf(m.name ?: "", m.dose?.let { fmtNum(it) } ?: "", m.unit ?: "", m.time?.toString() ?: "").joinToString(":") { enc(it) }
+}
+
+/** Inverse of [encodeMeds]; empty for blank or unreadable text. Trailing blank meds are dropped. */
+fun decodeMeds(s: String?): List<Med> {
+    if (s.isNullOrBlank()) return emptyList()
+    return s.split(';').take(MAX_MEDS).map { part ->
+        val f = part.split(':').map { dec(it) }
+        Med(f.getOrNull(0)?.ifBlank { null }, f.getOrNull(1)?.replace(',', '.')?.toDoubleOrNull(),
+            f.getOrNull(2)?.ifBlank { null }, f.getOrNull(3)?.toIntOrNull()?.takeIf { it in 0..1439 })
+    }.dropLastWhile { it.isBlank }
+}
+
+private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
+private fun dec(s: String) = try { java.net.URLDecoder.decode(s, "UTF-8") } catch (e: Exception) { s }
+
+/**
+ * Source of truth for medication is [meds] (index = settings slot, so a blank med may precede others);
+ * medDose/medTime/medUnit/medName mirror meds[0], which is all that older versions knew.
+ */
 data class Entry(
     val ts: Long,
     val anxiety: Int?,
@@ -47,10 +92,7 @@ data class Entry(
     val wakeMin: Int?,
     val sleep: Int?,
     val causes: List<String> = emptyList(),
-    val medDose: Double? = null,
-    val medTime: Int? = null,
-    val medUnit: String? = null,
-    val medName: String? = null,
+    val meds: List<Med> = emptyList(),
     val nightSweats: Boolean? = null,
     val alcohol: Boolean? = null,
     val cannabis: Boolean? = null,
@@ -61,8 +103,12 @@ data class Entry(
     val source: String = SOURCE_MANUAL,      // SOURCE_MANUAL | SOURCE_PROMPTED | SOURCE_FOLLOWUP | SOURCE_RECALLED
     val promptId: String? = null,            // PromptRec.id when answered from a prompted check-in
 ) {
-    /** e.g. "5 mg"; null when no dose was recorded. */
-    val medLabel: String? get() = medDose?.let { fmtDose(it, medUnit) } ?: medUnit
+    val medDose: Double? get() = meds.firstOrNull()?.dose
+    val medTime: Int? get() = meds.firstOrNull()?.time
+    val medUnit: String? get() = meds.firstOrNull()?.unit
+    val medName: String? get() = meds.firstOrNull()?.name
+    /** e.g. "5 mg" (first medication); null when no dose was recorded. */
+    val medLabel: String? get() = meds.firstOrNull()?.doseLabel
     val dateTime: LocalDateTime
         get() = LocalDateTime.ofInstant(Instant.ofEpochMilli(ts),
             offsetMin?.let { ZoneOffset.ofTotalSeconds(it * 60) } ?: ZoneId.systemDefault())
@@ -129,10 +175,20 @@ val SUPPORT_KEYS = listOf("crisisLabel", "crisisNumber", "personLabel", "personN
 /** Medication settings keys, in CSV order. */
 val MED_KEYS = listOf("name", "unit", "usualTime", "dose")
 
+/** '#med' key for setting [key] of medication [i] (0-based): plain "name" for the first, "name.1".."name.3" for the others. */
+fun medKey(key: String, i: Int) = if (i == 0) key else "$key.$i"
+
+/** Inverse of [medKey]: (setting key, medication index), or null for an unknown key (older apps skip these too). */
+fun parseMedKey(k: String): Pair<String, Int>? {
+    val base = k.substringBefore('.')
+    val i = if ('.' in k) k.substringAfter('.').toIntOrNull() ?: return null else 0
+    return if (base in MED_KEYS && i in 0 until MAX_MEDS && (i != 0 || '.' !in k)) base to i else null
+}
+
 /** Calm cards and support contacts, carried in the CSV as '#' rows after the entries. */
 data class CsvSettings(val cards: Map<String, CauseCard> = emptyMap(), val support: Map<String, String> = emptyMap(),
                        val prompts: List<PromptRec> = emptyList(),
-                       /** Medication settings: name, unit, usualTime (HH:mm), dose; only keys that are set. */
+                       /** Medication settings by [medKey] (name, unit, usualTime as HH:mm, dose); only keys that are set. */
                        val med: Map<String, String> = emptyMap())
 
 /** UTC offset in minutes of the device zone at [ts]. */
@@ -191,8 +247,8 @@ fun Entry.summary(): String {
         append("  Caf ${yn(caffeine)}  Food ${yn(food)}  Ex ${yn(exercise)}")
         append("\nPartner ${partner?.let { PARTNER_DISPLAY[it] } ?: "-"}")
         append("  Wake ${wakeMin?.let { fmtMin(it) } ?: "-"}  Sleep ${sleep ?: "-"}")
-        if (medLabel != null || medTime != null)
-            append("\nMed ${listOfNotNull(medName, medLabel ?: "-").joinToString(" ")} ${medTime?.let { fmtMin(it) } ?: ""}")
+        for (m in meds) if (m.doseLabel != null || m.time != null)
+            append("\nMed ${listOfNotNull(m.name, m.doseLabel ?: "-").joinToString(" ")} ${m.time?.let { fmtMin(it) } ?: ""}")
         if (causes.isNotEmpty()) append("\n" + causes.joinToString(", "))
     }
 }
@@ -202,12 +258,9 @@ object Csv {
     private val d = DateTimeFormatter.ISO_LOCAL_DATE
     private val t = DateTimeFormatter.ofPattern("HH:mm:ss")
     const val HEADER =
-        "timestamp,date,time,anxiety,caffeine,food_3h,exercise_today,partner,wake_time,sleep_quality,med_dose,med_time,causes,med_unit,med_name,night_sweats,alcohol,cannabis,utc_offset,joy,after,tools,source,prompt_id"
+        "timestamp,date,time,anxiety,caffeine,food_3h,exercise_today,partner,wake_time,sleep_quality,med_dose,med_time,causes,med_unit,med_name,night_sweats,alcohol,cannabis,utc_offset,joy,after,tools,source,prompt_id,meds"
 
     private fun b(v: Boolean?) = when (v) { true -> "1"; false -> "0"; null -> "" }
-
-    private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
-    private fun dec(s: String) = try { java.net.URLDecoder.decode(s, "UTF-8") } catch (e: Exception) { s }
 
     fun build(entries: List<Entry>, settings: CsvSettings = CsvSettings()): String = buildString {
         append(HEADER).append('\n')
@@ -229,7 +282,7 @@ object Csv {
                 e.joy?.toString() ?: "",
                 e.after?.toString() ?: "",
                 e.tools.joinToString(";"),
-                e.source, e.promptId?.replace(",", " ") ?: "",
+                e.source, e.promptId?.replace(",", " ") ?: "", encodeMeds(e.meds),
             ).joinToString(","))
             append('\n')
         }
@@ -240,7 +293,7 @@ object Csv {
         for ((name, c) in settings.cards)
             append("#card,${enc(name)},${enc(c.thought)},${enc(c.todo)},${if (c.heavy) "1" else "0"}\n")
         for (k in SUPPORT_KEYS) settings.support[k]?.let { append("#support,$k,${enc(it)}\n") }
-        for (k in MED_KEYS) settings.med[k]?.let { append("#med,$k,${enc(it)}\n") }
+        for (i in 0 until MAX_MEDS) for (k in MED_KEYS) settings.med[medKey(k, i)]?.let { append("#med,${medKey(k, i)},${enc(it)}\n") }
     }
 
     private val PCT = Regex("%[0-9A-Fa-f]{2}")
@@ -316,7 +369,7 @@ object Csv {
                     }
                 }
                 "#support" -> if (f.size >= 3 && f[1].first in SUPPORT_KEYS) support[f[1].first] = v(2)
-                "#med" -> if (f.size >= 3 && f[1].first in MED_KEYS) med[f[1].first] = v(2)
+                "#med" -> if (f.size >= 3 && parseMedKey(f[1].first) != null) med[f[1].first] = v(2)
             }
         }
         return CsvSettings(cards, support, prompts.values.toList(), med)
@@ -345,7 +398,7 @@ object Csv {
                 col("partner")?.lowercase()?.let { PARTNER_LABELS.indexOf(it) }?.takeIf { it >= 0 },
                 min("wake_time"), col("sleep_quality")?.toIntOrNull(),
                 col("causes")?.split(";")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList(),
-                dose, min("med_time"), col("med_unit") ?: legacyUnit, col("med_name"),
+                decodeMeds(col("meds")).ifEmpty { legacyMeds(dose, min("med_time"), col("med_unit") ?: legacyUnit, col("med_name")) },
                 bool("night_sweats"), bool("alcohol"), bool("cannabis"), off ?: localOffsetMin(ts),
                 col("joy")?.toIntOrNull()?.takeIf { it in 1..5 },
                 col("after")?.toIntOrNull()?.takeIf { it in 1..10 },

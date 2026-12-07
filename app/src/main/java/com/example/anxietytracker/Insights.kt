@@ -150,10 +150,13 @@ fun computeSweatInsights(all: List<Entry>, fromMs: Long = 0L): SweatInsights? {
     val anxDay = byDay.mapNotNull { (d, es) ->
         es.mapNotNull { it.anxiety }.takeIf { it.isNotEmpty() }?.let { d to it.average() }
     }.toMap()
-    class Night(val day: Long, val sweat: Boolean, val alcohol: Boolean?, val cannabis: Boolean?, val dose: Entry?)
+    class Night(val day: Long, val sweat: Boolean, val alcohol: Boolean?, val cannabis: Boolean?, val doses: Map<String, Med>)
     fun lastOn(d: Long, pick: (Entry) -> Boolean?): Boolean? =
         byDay[d]?.sortedBy { it.ts }?.lastOrNull { pick(it) != null }?.let { pick(it) }
-    fun doseOn(d: Long): Entry? = byDay[d]?.sortedBy { it.ts }?.lastOrNull { it.medDose != null }
+    /** Latest recorded dose of each medication (by [Med.groupName]) on day [d]. */
+    fun dosesOn(d: Long): Map<String, Med> = buildMap {
+        byDay[d]?.sortedBy { it.ts }?.forEach { e -> e.meds.filter { it.dose != null }.forEach { put(it.groupName, it) } }
+    }
     val nights = byDay.toSortedMap().mapNotNull { (d, es) ->
         val sorted = es.sortedBy { it.ts }
         if (sorted.last().ts < fromMs) return@mapNotNull null
@@ -161,7 +164,7 @@ fun computeSweatInsights(all: List<Entry>, fromMs: Long = 0L): SweatInsights? {
         Night(d, sweat,
             lastOn(d - 1) { it.alcohol },
             lastOn(d - 1) { it.cannabis },
-            doseOn(d - 1) ?: doseOn(d))
+            dosesOn(d) + dosesOn(d - 1))
     }
     if (nights.size < 3) return null
 
@@ -184,17 +187,16 @@ fun computeSweatInsights(all: List<Entry>, fromMs: Long = 0L): SweatInsights? {
         lines += SweatLine("Higher-anxiety days",
             "avg ${"%.1f".format(prevS.average())} vs ${"%.1f".format(prevN.average())} the day before")
 
-    val byDose = nights.mapNotNull { n ->
-        val e = n.dose
-        val v = e?.medDose
-        val lbl = e?.medLabel
-        if (v == null || lbl == null) null else (v to lbl) to n
-    }.groupBy({ it.first }, { it.second })
-        .filter { it.value.size >= 2 }
-        .toSortedMap(compareBy<Pair<Double, String>>({ it.first }, { it.second }))
-    if (byDose.size >= 2)
-        lines += SweatLine("By medication dose",
-            byDose.entries.joinToString(" · ") { "${it.key.second} ${rate(it.value)}" })
+    // One line per medication: the dose on the day before (falling back to the night's own day), then the sweat rate.
+    for (name in nights.flatMap { it.doses.keys }.distinct().sorted()) {
+        val byDose = nights.mapNotNull { n -> n.doses[name]?.let { m -> (m.dose!! to m.doseLabel!!) to n } }
+            .groupBy({ it.first }, { it.second })
+            .filter { it.value.size >= 2 }
+            .toSortedMap(compareBy<Pair<Double, String>>({ it.first }, { it.second }))
+        if (byDose.size >= 2)
+            lines += SweatLine(if (name == MED_FALLBACK_NAME) "By medication dose" else "By $name dose",
+                byDose.entries.joinToString(" · ") { "${it.key.second} ${rate(it.value)}" })
+    }
 
     return SweatInsights(nights.size, nights.count { it.sweat }, lines)
 }
@@ -202,12 +204,15 @@ fun computeSweatInsights(all: List<Entry>, fromMs: Long = 0L): SweatInsights? {
 /** One row of the joy-by-dose table; averages are null when that side has no entries. */
 data class DoseRow(val label: String, val anxN: Int, val anxAvg: Double?, val joyN: Int, val joyAvg: Double?)
 
+/** The joy-by-dose table of one medication ([med] = [Med.groupName]); always >= 2 rows. */
+data class DoseGroup(val med: String, val rows: List<DoseRow>)
+
 data class JoyCauseRow(val label: String, val n: Int, val avg: Double)
 
 data class JoyInsights(
     val count: Int,
     val avg: Double,
-    val doses: List<DoseRow>,
+    val doses: List<DoseGroup>,
     val causes: List<JoyCauseRow>,
 )
 
@@ -220,17 +225,23 @@ fun computeJoyInsights(all: List<Entry>): JoyInsights? {
     if (joyEntries.size < 3) return null
     val avg = joyEntries.map { it.joy!! }.average()
 
-    // Group by the dose recorded on each entry: numeric value first (no dose number sorts last), then label.
-    val groups = all.filter { it.medLabel != null }
-        .groupBy { (it.medDose ?: Double.MAX_VALUE) to it.medLabel!! }
-        .toSortedMap(compareBy<Pair<Double, String>>({ it.first }, { it.second }))
-    val doses = groups.mapNotNull { (key, es) ->
-        val anx = es.mapNotNull { it.anxiety }
-        val joy = es.mapNotNull { it.joy }
-        if (anx.size < 3 && joy.size < 3) null
-        else DoseRow(key.second, anx.size, anx.takeIf { it.isNotEmpty() }?.average(),
-            joy.size, joy.takeIf { it.isNotEmpty() }?.average())
-    }
+    // Per medication, group by the dose recorded on each entry: numeric value first (no dose number sorts last), then label.
+    // A medication needs at least 2 dose rows to be worth a table.
+    val doses = all.flatMap { e -> e.meds.filter { it.doseLabel != null }.map { it to e } }
+        .groupBy({ it.first.groupName }, { it.first to it.second })
+        .toSortedMap()
+        .mapNotNull { (name, pairs) ->
+            val rows = pairs.groupBy({ (it.first.dose ?: Double.MAX_VALUE) to it.first.doseLabel!! }, { it.second })
+                .toSortedMap(compareBy<Pair<Double, String>>({ it.first }, { it.second }))
+                .mapNotNull { (key, es) ->
+                    val anx = es.mapNotNull { it.anxiety }
+                    val joy = es.mapNotNull { it.joy }
+                    if (anx.size < 3 && joy.size < 3) null
+                    else DoseRow(key.second, anx.size, anx.takeIf { it.isNotEmpty() }?.average(),
+                        joy.size, joy.takeIf { it.isNotEmpty() }?.average())
+                }
+            if (rows.size >= 2) DoseGroup(name, rows) else null
+        }
 
     val causes = joyEntries.flatMap { e -> e.causes.distinct().map { it to e.joy!! } }
         .groupBy({ it.first }, { it.second })

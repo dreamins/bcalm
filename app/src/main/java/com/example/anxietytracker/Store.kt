@@ -9,6 +9,9 @@ import java.time.LocalDate
 
 data class SyncState(val time: Long, val message: String)
 
+/** A medication as set in Settings (unit is one of [MED_UNITS]; dose = current dose, null = none). */
+data class MedSetting(val name: String, val unit: String, val usualTime: Int?, val dose: Double?)
+
 /** Draft + settings in SharedPreferences; entries in a simple line file. */
 object Store {
     private lateinit var prefs: SharedPreferences
@@ -135,85 +138,132 @@ object Store {
     }
 
     // ---- medication: name/unit/usual time set in Settings; dose picked on the Log screen ----
-    var medName: String
-        get() = prefs.getString("medName", "") ?: ""
-        set(v) { prefs.edit().putString("medName", clean(v)).apply(); CsvSync.enqueueIfEnabled(appCtx) }
-    var medUnit: String
-        get() = normalizeMedUnit(prefs.getString("medUnit", null))
-        set(v) { prefs.edit().putString("medUnit", normalizeMedUnit(v)).apply(); CsvSync.enqueueIfEnabled(appCtx) }
-    /** Usual time taken, minutes since midnight (null = none). */
-    var medUsualTime: Int?
-        get() = if (prefs.contains("medUsualTime")) prefs.getInt("medUsualTime", 0) else null
-        set(v) { prefs.edit().apply { if (v == null) remove("medUsualTime") else putInt("medUsualTime", v) }.apply(); CsvSync.enqueueIfEnabled(appCtx) }
+    // Med 1 keeps the original prefs keys (medName, medUnit, medUsualTime, medDoseNum); meds 2..4 use "<key>_<index>".
+    // "medCount" (default 1, max MAX_MEDS) says how many slots are shown.
+    private fun mk(base: String, i: Int) = if (i == 0) base else "${base}_$i"
+    private fun medCount() = prefs.getInt("medCount", 1).coerceIn(1, MAX_MEDS)
 
-    /** Current dose (null = none). Carries over day to day until changed; recorded with every entry. */
-    private val _medDose = MutableStateFlow<Double?>(null)
-    val medDose: StateFlow<Double?> = _medDose
-    fun setMedDose(v: Double?) {
-        storeMedDose(v)
+    private fun readMed(i: Int) = MedSetting(
+        prefs.getString(mk("medName", i), "") ?: "",
+        normalizeMedUnit(prefs.getString(mk("medUnit", i), null)),
+        if (prefs.contains(mk("medUsualTime", i))) prefs.getInt(mk("medUsualTime", i), 0) else null,
+        prefs.getString(mk("medDoseNum", i), null)?.toDoubleOrNull())
+
+    /** Configured medications (always at least one slot, possibly blank). Doses carry over day to day until changed. */
+    private val _meds = MutableStateFlow<List<MedSetting>>(emptyList())
+    val meds: StateFlow<List<MedSetting>> = _meds
+    private fun reloadMeds() { _meds.value = List(medCount()) { readMed(it) } }
+
+    private fun editMed(i: Int, sync: Boolean = true, f: android.content.SharedPreferences.Editor.() -> Unit) {
+        if (i !in 0 until medCount()) return
+        prefs.edit().apply(f).apply()
+        reloadMeds()
+        if (sync) CsvSync.enqueueIfEnabled(appCtx)
+    }
+    fun setMedName(i: Int, v: String) = editMed(i) { putString(mk("medName", i), clean(v)) }
+    fun setMedUnit(i: Int, v: String) = editMed(i) { putString(mk("medUnit", i), normalizeMedUnit(v)) }
+    /** Usual time taken, minutes since midnight (null = none). */
+    fun setMedUsualTime(i: Int, v: Int?) = editMed(i) { if (v == null) remove(mk("medUsualTime", i)) else putInt(mk("medUsualTime", i), v) }
+    /** Current dose (null = none); recorded with every entry. */
+    fun setMedDose(i: Int, v: Double?) = editMed(i) { if (v == null) remove(mk("medDoseNum", i)) else putString(mk("medDoseNum", i), fmtNum(v)) }
+
+    /** Adds an empty medication slot; false at [MAX_MEDS]. */
+    fun addMed(): Boolean {
+        val n = medCount()
+        if (n >= MAX_MEDS) return false
+        prefs.edit().putInt("medCount", n + 1).apply()
+        reloadMeds()
+        return true
+    }
+
+    /** Removes medication [i] (1..3) and shifts the later ones up. Med 1 can only be cleared, not removed. */
+    fun removeMed(i: Int) {
+        val n = medCount()
+        if (i !in 1 until n) return
+        val e = prefs.edit()
+        for (j in i until n) for (k in listOf("medName", "medUnit", "medUsualTime", "medDoseNum")) {
+            val v = if (j + 1 < n) prefs.all[mk(k, j + 1)] else null
+            when (v) {
+                is Int -> e.putInt(mk(k, j), v)
+                is String -> e.putString(mk(k, j), v)
+                else -> e.remove(mk(k, j))
+            }
+        }
+        e.putInt("medCount", n - 1).apply()
+        reloadMeds()
         CsvSync.enqueueIfEnabled(appCtx)
     }
 
-    private fun storeMedDose(v: Double?) {
-        _medDose.value = v
-        prefs.edit().apply { if (v == null) remove("medDoseNum") else putString("medDoseNum", fmtNum(v)) }.apply()
-    }
-
-    /** Medication settings for the CSV ('#med' rows); unset values are omitted. */
+    /** Medication settings for the CSV ('#med' rows, keys per [medKey]); unset values are omitted. */
     private fun medCsv(): Map<String, String> = buildMap {
-        medName.takeIf { it.isNotBlank() }?.let { put("name", it) }
-        if (prefs.contains("medUnit") || _medDose.value != null) put("unit", medUnit)
-        medUsualTime?.let { put("usualTime", fmtMin(it)) }
-        _medDose.value?.let { put("dose", fmtNum(it)) }
+        _meds.value.forEachIndexed { i, m ->
+            m.name.takeIf { it.isNotBlank() }?.let { put(medKey("name", i), it) }
+            if (prefs.contains(mk("medUnit", i)) || m.dose != null) put(medKey("unit", i), m.unit)
+            m.usualTime?.let { put(medKey("usualTime", i), fmtMin(it)) }
+            m.dose?.let { put(medKey("dose", i), fmtNum(it)) }
+        }
     }
 
     /**
-     * Applies one '#med' value (same normalization as the setters, never enqueues a sync).
-     * With [onlyIfUnset] a value already set locally is kept. Returns true if it changed.
+     * Applies one '#med' value for medication [i] (same normalization as the setters, never enqueues a sync).
+     * Slots beyond the current count are added on a change. With [onlyIfUnset] a value already set locally is kept.
+     * Returns true if it changed.
      */
-    private fun applyMed(key: String, raw: String, onlyIfUnset: Boolean): Boolean {
+    private fun applyMed(key: String, raw: String, onlyIfUnset: Boolean, i: Int = 0): Boolean {
+        if (i !in 0 until MAX_MEDS) return false
+        val cur = if (i < medCount()) readMed(i) else MedSetting("", "mg", null, null)
+        val isUnitSet = i < medCount() && prefs.contains(mk("medUnit", i))
+        val e = prefs.edit()
         when (key) {
             "name" -> {
                 val nv = clean(raw)
-                if (nv.isEmpty() || (onlyIfUnset && medName.isNotBlank()) || medName == nv) return false
-                prefs.edit().putString("medName", nv).apply()
+                if (nv.isEmpty() || (onlyIfUnset && cur.name.isNotBlank()) || cur.name == nv) return false
+                e.putString(mk("medName", i), nv)
             }
             "unit" -> {
                 val nv = normalizeMedUnit(raw)
-                val isSet = prefs.contains("medUnit")
-                if ((onlyIfUnset && isSet) || (isSet && medUnit == nv)) return false
-                prefs.edit().putString("medUnit", nv).apply()
+                if ((onlyIfUnset && isUnitSet) || (isUnitSet && cur.unit == nv)) return false
+                e.putString(mk("medUnit", i), nv)
             }
             "usualTime" -> {
                 val parts = raw.trim().split(":")
                 val h = parts.getOrNull(0)?.toIntOrNull() ?: return false
                 val m = parts.getOrNull(1)?.toIntOrNull() ?: 0
                 val nv = (h * 60 + m).takeIf { h in 0..23 && m in 0..59 } ?: return false
-                if ((onlyIfUnset && medUsualTime != null) || medUsualTime == nv) return false
-                prefs.edit().putInt("medUsualTime", nv).apply()
+                if ((onlyIfUnset && cur.usualTime != null) || cur.usualTime == nv) return false
+                e.putInt(mk("medUsualTime", i), nv)
             }
             "dose" -> {
                 val nv = raw.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it >= 0 } ?: return false
-                if ((onlyIfUnset && _medDose.value != null) || _medDose.value == nv) return false
-                storeMedDose(nv)
+                if ((onlyIfUnset && cur.dose != null) || cur.dose == nv) return false
+                e.putString(mk("medDoseNum", i), fmtNum(nv))
             }
             else -> return false
         }
+        if (i >= medCount()) e.putInt("medCount", i + 1)
+        e.apply()
+        reloadMeds()
         return true
+    }
+
+    /** Applies a '#med' map keyed by [medKey]; true if anything changed. */
+    private fun applyMedMap(med: Map<String, String>, onlyIfUnset: Boolean): Boolean {
+        var changed = false
+        for ((k, v) in med) parseMedKey(k)?.let { (key, i) -> if (applyMed(key, v, onlyIfUnset, i)) changed = true }
+        return changed
     }
 
     /** Old CSVs have no '#med' rows: fill any still-unset medication setting from the most recent entries. */
     private fun fillMedFromEntries(): Boolean {
         var changed = false
         val es = _entries.value
-        val e = es.filter { it.medName != null || it.medUnit != null || it.medDose != null }.maxByOrNull { it.ts }
-        if (e != null) {
-            e.medName?.let { if (applyMed("name", it, true)) changed = true }
-            e.medUnit?.let { if (applyMed("unit", it, true)) changed = true }
-            e.medDose?.let { if (applyMed("dose", fmtNum(it), true)) changed = true }
+        es.filter { e -> e.meds.any { it.name != null || it.unit != null || it.dose != null } }.maxByOrNull { it.ts }?.meds?.forEachIndexed { i, m ->
+            m.name?.let { if (applyMed("name", it, true, i)) changed = true }
+            m.unit?.let { if (applyMed("unit", it, true, i)) changed = true }
+            m.dose?.let { if (applyMed("dose", fmtNum(it), true, i)) changed = true }
         }
-        es.filter { it.medTime != null }.maxByOrNull { it.ts }?.medTime?.let {
-            if (applyMed("usualTime", fmtMin(it), true)) changed = true
+        es.filter { e -> e.meds.any { it.time != null } }.maxByOrNull { it.ts }?.meds?.forEachIndexed { i, m ->
+            m.time?.let { if (applyMed("usualTime", fmtMin(it), true, i)) changed = true }
         }
         return changed
     }
@@ -235,7 +285,7 @@ object Store {
             if (n != null && !prefs.contains("medDoseNum")) prefs.edit().putString("medDoseNum", fmtNum(n)).apply()
             if (raw != normalizeMedUnit(raw)) prefs.edit().putString("medUnit", normalizeMedUnit(raw)).apply()
         }
-        _medDose.value = prefs.getString("medDoseNum", null)?.toDoubleOrNull()
+        reloadMeds()
     }
 
     private fun clean(s: String) = s.trim().replace(Regex("[;|,\n]"), " ").take(30)
@@ -340,7 +390,7 @@ object Store {
         s.support["personNumber"]?.takeIf { personNumber.isBlank() }?.let { personNumber = it }
         s.support["customStep"]?.takeIf { customStep.isBlank() }?.let { customStep = it }
         var medChanged = false
-        for ((k, v) in s.med) if (applyMed(k, v, true)) medChanged = true
+        if (applyMedMap(s.med, true)) medChanged = true
         if (s.med.isEmpty() && fillMedFromEntries()) medChanged = true   // old CSV without '#med' rows
         if (medChanged) { _supportVersion.value += 1; CsvSync.enqueueIfEnabled(appCtx) }
         return n
@@ -409,7 +459,7 @@ object Store {
         }
         if (supportChanged) { _supportVersion.value += 1; changed = true }
         var medChanged = false
-        for ((k, v) in s.med) if (applyMed(k, v, false)) medChanged = true
+        if (applyMedMap(s.med, false)) medChanged = true
         if (s.med.isEmpty() && list.isNotEmpty() && fillMedFromEntries()) medChanged = true   // old file without '#med' rows
         if (medChanged) { _supportVersion.value += 1; changed = true }
         return changed
@@ -479,8 +529,8 @@ object Store {
     fun entryFrom(d: Draft, causes: List<String> = emptyList(), ts: Long = System.currentTimeMillis(), offsetMin: Int? = localOffsetMin(ts), joy: Int? = null): Entry {
         val n = d.normalized()
         return Entry(ts, n.anxiety, n.caffeine, n.food, n.exercise, n.partner, n.wakeMin, n.sleep, causes,
-            _medDose.value, medUsualTime, _medDose.value?.let { medUnit.ifBlank { null } },
-            _medDose.value?.let { medName.ifBlank { null } }, n.nightSweats, n.alcohol, n.cannabis, offsetMin, joy)
+            _meds.value.map { m -> Med(m.name.ifBlank { null }.takeIf { m.dose != null }, m.dose, m.unit.takeIf { m.dose != null }, m.usualTime) }
+                .dropLastWhile { it.isBlank }, n.nightSweats, n.alcohol, n.cannabis, offsetMin, joy)
     }
 
     @Synchronized
@@ -557,7 +607,7 @@ object Store {
             listOf(e.ts.toString(), n(e.anxiety), bb(e.caffeine), bb(e.food), bb(e.exercise),
                 n(e.partner), n(e.wakeMin), n(e.sleep), e.causes.joinToString(";"),
                 e.medDose?.let { fmtNum(it) } ?: "", n(e.medTime), e.medUnit ?: "", e.medName ?: "", bb(e.nightSweats), bb(e.alcohol), bb(e.cannabis), n(e.offsetMin), n(e.joy),
-                n(e.after), e.tools.joinToString(";"), e.source, e.promptId ?: "").joinToString("|")
+                n(e.after), e.tools.joinToString(";"), e.source, e.promptId ?: "", encodeMeds(e.meds)).joinToString("|")
         })
         tmp.renameTo(file)
     }
@@ -570,13 +620,15 @@ object Store {
             val ts = p[0].toLongOrNull() ?: return@mapNotNull null
             fun i(s: String) = s.toIntOrNull()
             // Older lines have a free-text dose ("10 mg") in field 9 and no field 11.
+            // Field 22 (meds) is newer still; without it the single medication comes from fields 9-12.
             val (dose, legacyUnit) = parseDose(p.getOrNull(9))
             Entry(ts, i(p[1]), i(p[2])?.let { it == 1 }, i(p[3])?.let { it == 1 },
                 i(p[4])?.let { it == 1 }, i(p[5]), i(p[6]), i(p[7]),
                 p.getOrNull(8)?.split(";")?.filter { it.isNotBlank() } ?: emptyList(),
-                dose, p.getOrNull(10)?.let { i(it) },
-                p.getOrNull(11)?.takeIf { it.isNotBlank() } ?: legacyUnit,
-                p.getOrNull(12)?.takeIf { it.isNotBlank() },
+                decodeMeds(p.getOrNull(22)).ifEmpty {
+                    legacyMeds(dose, p.getOrNull(10)?.let { i(it) },
+                        p.getOrNull(11)?.takeIf { it.isNotBlank() } ?: legacyUnit, p.getOrNull(12)?.takeIf { it.isNotBlank() })
+                },
                 p.getOrNull(13)?.let { i(it) }?.let { it == 1 },
                 p.getOrNull(14)?.let { i(it) }?.let { it == 1 },
                 p.getOrNull(15)?.let { i(it) }?.let { it == 1 },
