@@ -26,14 +26,19 @@ data class Draft(
     val cannabis: Boolean? = null,      // describes today (the record day)
     val cannabisDay: Long = 0,
 ) {
-    /** Daily fields whose last-set date isn't today show as unset. */
+    /**
+     * Daily fields whose last-set date isn't today reset for the new day. exercise, wakeMin and sleep
+     * become null (unset). nightSweats, alcohol and cannabis become `false` (No) if the user has ever
+     * answered them (their *Day != 0), so a quiet day needs no tap; a never-used field stays null.
+     * "Yes" never carries over. A carried No looks like a tapped No; tapping Yes sets the *Day to today.
+     */
     fun normalized(today: Long = LocalDate.now().toEpochDay()): Draft = copy(
         exercise = if (exerciseDay == today) exercise else null,
         wakeMin = if (wakeDay == today) wakeMin else null,
         sleep = if (sleepDay == today) sleep else null,
-        nightSweats = if (nightSweatsDay == today) nightSweats else null,
-        alcohol = if (alcoholDay == today) alcohol else null,
-        cannabis = if (cannabisDay == today) cannabis else null,
+        nightSweats = if (nightSweatsDay == today) nightSweats else if (nightSweatsDay != 0L) false else null,
+        alcohol = if (alcoholDay == today) alcohol else if (alcoholDay != 0L) false else null,
+        cannabis = if (cannabisDay == today) cannabis else if (cannabisDay != 0L) false else null,
     )
 }
 
