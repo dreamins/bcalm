@@ -10,7 +10,10 @@ import java.time.LocalDate
 data class SyncState(val time: Long, val message: String)
 
 /** A medication as set in Settings (unit is one of [MED_UNITS]; dose = current dose, null = none). */
-data class MedSetting(val name: String, val unit: String, val usualTime: Int?, val dose: Double?)
+data class MedSetting(val name: String, val unit: String, val usualTime: Int?, val dose: Double?) {
+    /** Same identity as [Med.id], so entries are matched to settings by name, never by slot. */
+    val id: String get() = medId(name)
+}
 
 /** Draft + settings in SharedPreferences; entries in a simple line file. */
 object Store {
@@ -176,10 +179,23 @@ object Store {
         return true
     }
 
-    /** Removes medication [i] (1..3) and shifts the later ones up. Med 1 can only be cleared, not removed. */
-    fun removeMed(i: Int) {
+    /**
+     * Stops medication [i]: with several medications its slot is removed and the later ones shift up (entries are
+     * matched to settings by name, so history is unaffected); a lone medication keeps its name, unit and usual time
+     * and only loses its dose, so new entries stop carrying it and restarting is just entering a dose.
+     */
+    fun stopMed(i: Int): () -> Unit {
         val n = medCount()
-        if (i !in 1 until n) return
+        val before = _meds.value
+        val undo = { setAllMeds(before) }
+        if (i !in 0 until n) return undo
+        if (n == 1) {
+            prefs.edit().remove("medDoseNum").apply()
+            reloadMeds()
+            _supportVersion.value += 1
+            CsvSync.enqueueIfEnabled(appCtx)
+            return undo
+        }
         val e = prefs.edit()
         for (j in i until n) for (k in listOf("medName", "medUnit", "medUsualTime", "medDoseNum")) {
             val v = if (j + 1 < n) prefs.all[mk(k, j + 1)] else null
@@ -192,6 +208,39 @@ object Store {
         e.putInt("medCount", n - 1).apply()
         reloadMeds()
         CsvSync.enqueueIfEnabled(appCtx)
+        return undo
+    }
+
+    /** Writes [list] back as the complete medication settings (used to undo [stopMed]). */
+    private fun setAllMeds(list: List<MedSetting>) {
+        val e = prefs.edit().putInt("medCount", list.size.coerceIn(1, MAX_MEDS))
+        list.take(MAX_MEDS).forEachIndexed { i, m ->
+            e.putString(mk("medName", i), m.name).putString(mk("medUnit", i), m.unit)
+            if (m.usualTime == null) e.remove(mk("medUsualTime", i)) else e.putInt(mk("medUsualTime", i), m.usualTime)
+            if (m.dose == null) e.remove(mk("medDoseNum", i)) else e.putString(mk("medDoseNum", i), fmtNum(m.dose))
+        }
+        e.apply()
+        reloadMeds()
+        _supportVersion.value += 1
+        CsvSync.enqueueIfEnabled(appCtx)
+    }
+
+    /** Restarts a previously used medication [m] (name, unit, last dose): reuses a lone stopped slot, else adds one. */
+    fun restartMed(m: Med): Boolean {
+        val n = medCount()
+        val i = if (n == 1 && readMed(0).dose == null) 0 else n
+        if (i >= MAX_MEDS) return false
+        val e = prefs.edit()
+        e.putInt("medCount", maxOf(n, i + 1))
+        e.putString(mk("medName", i), clean(m.name ?: ""))
+        e.putString(mk("medUnit", i), normalizeMedUnit(m.unit))
+        if (m.dose != null) e.putString(mk("medDoseNum", i), fmtNum(m.dose)) else e.remove(mk("medDoseNum", i))
+        e.remove(mk("medUsualTime", i))
+        e.apply()
+        reloadMeds()
+        _supportVersion.value += 1
+        CsvSync.enqueueIfEnabled(appCtx)
+        return true
     }
 
     /** Medication settings for the CSV ('#med' rows, keys per [medKey]); unset values are omitted. */
@@ -253,16 +302,22 @@ object Store {
         return changed
     }
 
-    /** Old CSVs have no '#med' rows: fill any still-unset medication setting from the most recent entries. */
+    /**
+     * Old CSVs have no '#med' rows: fill still-unset medication settings from the most recent entries. Each entry
+     * medication goes to the slot with the same name (else the first nameless slot, else a new one), never by index.
+     */
     private fun fillMedFromEntries(): Boolean {
         var changed = false
+        fun slotFor(m: Med): Int = _meds.value.indexOfFirst { it.id == m.id && (m.name != null || it.name.isBlank()) }
+            .takeIf { it >= 0 } ?: _meds.value.indexOfFirst { it.name.isBlank() && it.dose == null }.takeIf { it >= 0 && m.name != null }
+            ?: if (m.name == null) 0 else medCount()
         val es = _entries.value
-        es.filter { e -> e.meds.any { it.name != null || it.unit != null || it.dose != null } }.maxByOrNull { it.ts }?.meds?.forEachIndexed { i, m ->
+        es.filter { e -> e.meds.any { it.name != null || it.unit != null || it.dose != null } }.maxByOrNull { it.ts }?.meds?.forEach { m ->
+            if (m.isBlank) return@forEach
+            val i = slotFor(m)
             m.name?.let { if (applyMed("name", it, true, i)) changed = true }
             m.unit?.let { if (applyMed("unit", it, true, i)) changed = true }
             m.dose?.let { if (applyMed("dose", fmtNum(it), true, i)) changed = true }
-        }
-        es.filter { e -> e.meds.any { it.time != null } }.maxByOrNull { it.ts }?.meds?.forEachIndexed { i, m ->
             m.time?.let { if (applyMed("usualTime", fmtMin(it), true, i)) changed = true }
         }
         return changed

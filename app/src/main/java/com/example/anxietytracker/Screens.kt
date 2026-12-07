@@ -170,7 +170,7 @@ fun AppScreen(vm: MainViewModel, onExport: () -> Unit, initialTab: Int = 0, prom
                 0 -> LogScreen(vm, snack)
                 1 -> ChartScreen(vm)
                 2 -> HistoryScreen(vm, snack)
-                else -> SettingsScreen(vm, onExport)
+                else -> SettingsScreen(vm, onExport, snack)
             }
         }
     }
@@ -702,8 +702,8 @@ private fun MedDoseRow(i: Int, med: MedSetting, entries: List<Entry>, vm: MainVi
     var otherDose by remember { mutableStateOf(false) }
     val dose = med.dose
     // Quick picks: the current dose plus the most recently used ones, smallest first.
-    val doseOptions = remember(entries, dose) {
-        (listOfNotNull(dose) + entries.asReversed().mapNotNull { e -> e.meds.getOrNull(i)?.dose }).distinct().take(4).sorted()
+    val doseOptions = remember(entries, dose, med.id) {
+        (listOfNotNull(dose) + entries.asReversed().mapNotNull { e -> e.meds.firstOrNull { it.id == med.id }?.dose }).distinct().take(4).sorted()
     }
     val label = med.name.ifBlank { "Med dose" }
     LabeledRow(if (med.unit.isBlank()) label else "$label (${med.unit})") {
@@ -1323,6 +1323,17 @@ fun ChartScreen(vm: MainViewModel) {
                     Caption(g.rows.joinToString(" / ") { "${it.anxN}" } + " anxiety and " +
                         g.rows.joinToString(" / ") { "${it.joyN}" } + " joy entries.")
                 }
+            }
+        }
+
+        val medHist = remember(all) { medHistory(all) }
+        if (medHist.isNotEmpty()) {
+            SectionCard(spacing = 0.dp) {
+                CardHeader("Medication history")
+                Spacer(Modifier.height(6.dp))
+                medHist.forEachIndexed { i, h -> SweatRowView(h.line(), null, divider = i < medHist.lastIndex) }
+                Caption("From your entries, all time. A medication counts as taken until an entry leaves it out.",
+                    Modifier.padding(top = 8.dp))
             }
         }
 
@@ -2030,7 +2041,7 @@ private fun SettingsSection(title: String, hint: String? = null, content: @Compo
 }
 
 @Composable
-fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit) {
+fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit, snack: SnackbarHostState) {
     val ctx = LocalContext.current
     val cs = MaterialTheme.colorScheme
     var promptsOn by remember { mutableStateOf(Store.promptsOn) }
@@ -2053,6 +2064,7 @@ fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit) {
     var personNumber by remember(supportVer) { mutableStateOf(Store.personNumber) }
     var customStep by remember(supportVer) { mutableStateOf(Store.customStep) }
     val meds by Store.meds.collectAsStateWithLifecycle()
+    val entries by vm.entries.collectAsStateWithLifecycle()
     val syncUri by Store.syncUri.collectAsStateWithLifecycle()
     val syncState by Store.syncState.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
@@ -2144,11 +2156,27 @@ fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit) {
         }
 
         SettingsSection("Medication",
-            "Recorded with every entry, up to $MAX_MEDS medications. Change doses here or under Today on the Log screen.") {
-            meds.forEachIndexed { i, _ ->
-                key(i, meds.size, supportVer) { MedFields(i, showHeading = meds.size > 1) }
+            "Recorded with every entry until you stop taking it, up to $MAX_MEDS medications. Change doses here or under Today on the Log screen.") {
+            meds.forEachIndexed { i, m ->
+                key(i, meds.size, supportVer) {
+                    MedFields(i, showHeading = meds.size > 1, canStop = meds.size > 1 || m.dose != null) {
+                        val name = m.name.ifBlank { "Medication ${i + 1}" }
+                        val undo = Store.stopMed(i)
+                        scope.launch {
+                            snack.currentSnackbarData?.dismiss()
+                            if (snack.showSnackbar("Stopped $name", actionLabel = "Undo", duration = SnackbarDuration.Short)
+                                == SnackbarResult.ActionPerformed) undo()
+                        }
+                    }
+                }
             }
-            if (meds.size < MAX_MEDS) TextButton(onClick = { Store.addMed() }) { Text("Add medication") }
+            if (meds.size < MAX_MEDS) {
+                TextButton(onClick = { Store.addMed() }) { Text("Add medication") }
+                val past = remember(entries, meds) { pastMeds(entries, meds.filter { it.dose != null }.map { it.id }.toSet()).take(4) }
+                past.forEach { m ->
+                    TextButton(onClick = { Store.restartMed(m) }) { Text("Restart ${m.label}") }
+                }
+            }
         }
 
         SettingsSection("Causes", "The \"What's going on?\" list on the Log screen. Past entries keep their causes.") {
@@ -2288,9 +2316,9 @@ fun SettingsScreen(vm: MainViewModel, onExport: () -> Unit) {
     }
 }
 
-/** Name, dose, unit and usual time fields of medication [i]; meds 2..4 also get a heading and a Remove button. */
+/** Name, dose, unit and usual time fields of medication [i], with a heading (when several) and a "Stop taking" button. */
 @Composable
-private fun MedFields(i: Int, showHeading: Boolean) {
+private fun MedFields(i: Int, showHeading: Boolean, canStop: Boolean, onStop: () -> Unit) {
     val cur = Store.meds.value[i]
     var medName by remember { mutableStateOf(cur.name) }
     var unit by remember { mutableStateOf(cur.unit) }
@@ -2298,9 +2326,9 @@ private fun MedFields(i: Int, showHeading: Boolean) {
     var doseText by remember { mutableStateOf(cur.dose?.let { fmtNum(it) } ?: "") }
     var usualTime by remember { mutableStateOf(cur.usualTime) }
     var showTime by remember { mutableStateOf(false) }
-    if (showHeading) Row(Modifier.fillMaxWidth().padding(top = if (i == 0) 0.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("Medication ${i + 1}", Modifier.weight(1f), fontSize = 14.sp, color = MaterialTheme.bcalm.secondary)
-        if (i > 0) TextButton(onClick = { Store.removeMed(i) }) { Text("Remove") }
+    Row(Modifier.fillMaxWidth().padding(top = if (i == 0) 0.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (showHeading) "Medication ${i + 1}" else "", Modifier.weight(1f), fontSize = 14.sp, color = MaterialTheme.bcalm.secondary)
+        TextButton(onClick = onStop, enabled = canStop) { Text("Stop taking") }
     }
     OutlinedTextField(value = medName, onValueChange = { medName = it.take(30); Store.setMedName(i, medName) },
         label = { Text("Name (optional)") }, singleLine = true, shape = SmallShape,

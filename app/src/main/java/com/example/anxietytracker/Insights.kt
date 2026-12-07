@@ -155,7 +155,7 @@ fun computeSweatInsights(all: List<Entry>, fromMs: Long = 0L): SweatInsights? {
         byDay[d]?.sortedBy { it.ts }?.lastOrNull { pick(it) != null }?.let { pick(it) }
     /** Latest recorded dose of each medication (by [Med.groupName]) on day [d]. */
     fun dosesOn(d: Long): Map<String, Med> = buildMap {
-        byDay[d]?.sortedBy { it.ts }?.forEach { e -> e.meds.filter { it.dose != null }.forEach { put(it.groupName, it) } }
+        byDay[d]?.sortedBy { it.ts }?.forEach { e -> e.meds.filter { it.dose != null }.forEach { put(it.id, it) } }
     }
     val nights = byDay.toSortedMap().mapNotNull { (d, es) ->
         val sorted = es.sortedBy { it.ts }
@@ -188,8 +188,9 @@ fun computeSweatInsights(all: List<Entry>, fromMs: Long = 0L): SweatInsights? {
             "avg ${"%.1f".format(prevS.average())} vs ${"%.1f".format(prevN.average())} the day before")
 
     // One line per medication: the dose on the day before (falling back to the night's own day), then the sweat rate.
-    for (name in nights.flatMap { it.doses.keys }.distinct().sorted()) {
-        val byDose = nights.mapNotNull { n -> n.doses[name]?.let { m -> (m.dose!! to m.doseLabel!!) to n } }
+    for (id in nights.flatMap { it.doses.keys }.distinct().sorted()) {
+        val name = nights.last { id in it.doses }.doses.getValue(id).groupName
+        val byDose = nights.mapNotNull { n -> n.doses[id]?.let { m -> (m.dose!! to m.doseLabel!!) to n } }
             .groupBy({ it.first }, { it.second })
             .filter { it.value.size >= 2 }
             .toSortedMap(compareBy<Pair<Double, String>>({ it.first }, { it.second }))
@@ -228,9 +229,10 @@ fun computeJoyInsights(all: List<Entry>): JoyInsights? {
     // Per medication, group by the dose recorded on each entry: numeric value first (no dose number sorts last), then label.
     // A medication needs at least 2 dose rows to be worth a table.
     val doses = all.flatMap { e -> e.meds.filter { it.doseLabel != null }.map { it to e } }
-        .groupBy({ it.first.groupName }, { it.first to it.second })
+        .groupBy({ it.first.id }, { it.first to it.second })
         .toSortedMap()
-        .mapNotNull { (name, pairs) ->
+        .mapNotNull { (_, pairs) ->
+            val name = pairs.last().first.groupName
             val rows = pairs.groupBy({ (it.first.dose ?: Double.MAX_VALUE) to it.first.doseLabel!! }, { it.second })
                 .toSortedMap(compareBy<Pair<Double, String>>({ it.first }, { it.second }))
                 .mapNotNull { (key, es) ->

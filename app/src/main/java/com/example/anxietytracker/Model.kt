@@ -48,7 +48,9 @@ data class Med(val name: String? = null, val dose: Double? = null, val unit: Str
     /** e.g. "Lexapro 10 mg"; null when there is neither name nor dose. */
     val label: String? get() = listOfNotNull(name, doseLabel).joinToString(" ").ifBlank { null }
     /** Name used to group a medication's doses in Insights. */
-    val groupName: String get() = name?.takeIf { it.isNotBlank() } ?: MED_FALLBACK_NAME
+    val groupName: String get() = name?.trim()?.takeIf { it.isNotEmpty() } ?: MED_FALLBACK_NAME
+    /** Case-insensitive identity of the medication across entries and settings (see [medId]). */
+    val id: String get() = medId(name)
 }
 
 const val MED_FALLBACK_NAME = "Medication"
